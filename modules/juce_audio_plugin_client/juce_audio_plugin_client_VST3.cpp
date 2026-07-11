@@ -2206,6 +2206,13 @@ private:
 
             owner->scaleManager.setHostScale (scaleToApply);
 
+            // The scale change invalidates any previously-reported physical size:
+            // without this, a host that calls getSize() before setContentScaleFactor()
+            // (e.g. Studio One on Windows at >100% display scaling) is forever served
+            // the stale unscaled size from lastReportedSize, frames the view too small,
+            // and the scaled-up content is clipped to the top-left corner.
+            lastReportedSize.reset();
+
             return kResultTrue;
            #else
             return kResultFalse;
