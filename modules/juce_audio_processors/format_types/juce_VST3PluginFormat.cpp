@@ -232,6 +232,93 @@ private:
     };
 };
 
+#if JUCE_MAC
+/*  Tracks how deeply the main run loop is nested.
+
+    Some plugins spin their own CFRunLoop from inside a call that holds an
+    internal lock - VCV Rack 2 does this on every editor tick, because GLFW's
+    joystick enumeration (_glfwInitJoysticksCocoa) runs a nested loop while
+    Rack's window mutex is held. A nested loop pumps JUCE's message queue, so
+    anything we have queued gets delivered right there, on top of the plugin's
+    own stack. If that queued work calls back into IPlugView, it blocks on a
+    lock the plugin already owns and the app deadlocks with no crash report.
+
+    Depth is observed rather than inferred. AppKit runs the main loop through
+    CFRunLoopRunSpecific once per event batch, so in normal operation the count
+    sits at 1 while a message is being delivered, and a plugin's own loop pushes
+    it to 2.
+
+    The observer can only be installed from inside a loop that has already been
+    entered, so its first pump under-counts by one. Until a full entry/exit cycle
+    has been seen the count is treated as uncalibrated and any depth at all
+    counts as nested: erring that way merely delays a scale update, while erring
+    the other way is the hang we are here to prevent.
+*/
+struct MainRunLoopDepth
+{
+    /** Starts observing. Call early - before any queued work might need to ask -
+        so calibration has happened by the time the answer matters. */
+    static void prepare()   { get(); }
+
+    static bool isNested()
+    {
+        auto& self = get();
+        const auto d = self.depth.load (std::memory_order_relaxed);
+
+        return self.calibrated.load (std::memory_order_relaxed) ? d > 1 : d >= 1;
+    }
+
+private:
+    MainRunLoopDepth()
+    {
+        observer.reset (CFRunLoopObserverCreateWithHandler (kCFAllocatorDefault,
+                                                            kCFRunLoopEntry | kCFRunLoopExit,
+                                                            true, 0,
+                                                            ^(CFRunLoopObserverRef, CFRunLoopActivity activity)
+                                                            {
+                                                                auto& self = get();
+
+                                                                if (activity == kCFRunLoopEntry)
+                                                                {
+                                                                    self.depth.fetch_add (1, std::memory_order_relaxed);
+                                                                }
+                                                                else if (self.depth.load (std::memory_order_relaxed) > 0)
+                                                                {
+                                                                    // Reaching zero means we have now seen a whole
+                                                                    // cycle, so the count is trustworthy from here.
+                                                                    if (self.depth.fetch_sub (1, std::memory_order_relaxed) == 1)
+                                                                        self.calibrated.store (true, std::memory_order_relaxed);
+                                                                }
+                                                            }));
+
+        if (observer != nullptr)
+            CFRunLoopAddObserver (CFRunLoopGetMain(), observer.get(), kCFRunLoopCommonModes);
+    }
+
+    static MainRunLoopDepth& get()
+    {
+        static MainRunLoopDepth instance;
+        return instance;
+    }
+
+    struct ObserverDeleter
+    {
+        void operator() (CFRunLoopObserverRef r) const noexcept
+        {
+            if (r != nullptr)
+            {
+                CFRunLoopRemoveObserver (CFRunLoopGetMain(), r, kCFRunLoopCommonModes);
+                CFRelease (r);
+            }
+        }
+    };
+
+    std::unique_ptr<std::remove_pointer_t<CFRunLoopObserverRef>, ObserverDeleter> observer;
+    std::atomic<int> depth { 0 };
+    std::atomic<bool> calibrated { false };
+};
+#endif
+
 struct VST3PluginWindow final : public AudioProcessorEditor,
                                 public RunLoop,
                                 public IPlugFrame,
@@ -246,6 +333,12 @@ struct VST3PluginWindow final : public AudioProcessorEditor,
         , embeddedComponent (*owner)
          #endif
     {
+       #if JUCE_MAC
+        // Begin observing run loop nesting now rather than on first use, so the
+        // count is calibrated before the scale notifier can ask about it.
+        MainRunLoopDepth::prepare();
+       #endif
+
         setSize (10, 10);
         setOpaque (true);
         setVisible (true);
@@ -587,19 +680,40 @@ private:
         {
             MessageManager::callAsync ([ref = Component::SafePointer<VST3PluginWindow> (&window), platformScale]
             {
-                if (auto* r = ref.getComponent())
-                {
-                    r->nativeScaleFactor = platformScale;
-                    r->setContentScaleFactor();
-                    r->resizeToFit();
-
-                   #if JUCE_WINDOWS
-                    r->embeddedComponent.updateHWNDBounds();
-                   #elif JUCE_LINUX || JUCE_BSD
-                    r->embeddedComponent.updateEmbeddedBounds();
-                   #endif
-                }
+                applyScale (ref, platformScale);
             });
+        }
+
+        static void applyScale (Component::SafePointer<VST3PluginWindow> ref, float platformScale)
+        {
+            auto* r = ref.getComponent();
+
+            if (r == nullptr)
+                return;
+
+           #if JUCE_MAC
+            // setContentScaleFactor() and resizeToFit() both call into IPlugView.
+            // If this message is being delivered from a run loop the plugin spun
+            // itself, doing so now would re-enter the plugin while it holds its
+            // own lock. Wait for the nested loop to unwind instead - the scale
+            // change is cosmetic and losing a frame over it costs nothing next
+            // to hanging the app.
+            if (MainRunLoopDepth::isNested())
+            {
+                Timer::callAfterDelay (100, [ref, platformScale] { applyScale (ref, platformScale); });
+                return;
+            }
+           #endif
+
+            r->nativeScaleFactor = platformScale;
+            r->setContentScaleFactor();
+            r->resizeToFit();
+
+           #if JUCE_WINDOWS
+            r->embeddedComponent.updateHWNDBounds();
+           #elif JUCE_LINUX || JUCE_BSD
+            r->embeddedComponent.updateEmbeddedBounds();
+           #endif
         }
     };
 
