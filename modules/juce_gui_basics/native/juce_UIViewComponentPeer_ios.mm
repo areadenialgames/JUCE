@@ -1036,6 +1036,10 @@ static bool attemptToConsumeKeys (JuceUIView* view, NSSet<UIPress*>* presses)
             const auto code = getKeyCodeForKey (key);
             const auto handleCodepoint = [view, &used, code] (juce_wchar codepoint)
             {
+                // A key handler can delete the peer (e.g. Escape closing a popup)
+                if (view->owner == nullptr)
+                    return;
+
                 // These both need to fire; no short-circuiting!
                 used |= view->owner->handleKeyUpOrDown (true);
                 used |= view->owner->handleKeyPress (code, codepoint);
@@ -1056,6 +1060,9 @@ static bool attemptToConsumeKeys (JuceUIView* view, NSSet<UIPress*>* presses)
 {
     const auto handledEvent = [&]
     {
+        if (owner == nullptr)
+            return false;
+
         if (@available (iOS 13.4, *))
         {
             auto isEscape = false;
@@ -1096,6 +1103,11 @@ static bool doKeysUp (UIViewComponentPeer* owner, NSSet<UIPress*>* presses, UIPr
         for (UIPress* press in presses)
             if (auto* key = [press key])
                 iOSGlobals::keysCurrentlyDown.setDown (getKeyCodeForKey (key), false);
+
+        // The key-down may have deleted the peer (e.g. Escape or Return closing a popup or
+        // dialog), leaving this view orphaned when the matching key-up arrives.
+        if (owner == nullptr)
+            return false;
 
         return owner->findCurrentTextInputTarget() == nullptr && owner->handleKeyUpOrDown (false);
     }
